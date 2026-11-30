@@ -1,272 +1,1793 @@
-"""OBV Quant Terminal — application Streamlit autonome, reconstruite à partir des données historiques du projet."""
-from datetime import datetime
-import numpy as np
+
+import streamlit as st
 import pandas as pd
+import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
-import streamlit as st
+from plotly.subplots import make_subplots
+from pathlib import Path
+from obv_compat import read_project_excel, virtual_excel_exists, dynamic_mc_charts
 
-from quant_core import (
-    CAPITAL, TRAIN, N_REBAL, FEE, STRATEGIES, market, technical,
-    obv_path, selected, optimisations, walkforward, robustness, stress, montecarlo
+# CONFIGURATION
+st.set_page_config(
+    page_title="OBV Quant Terminal",
+    page_icon="📈",
+    layout="wide"
 )
 
-st.set_page_config(page_title="OBV | Quant Terminal", page_icon="📊", layout="wide", initial_sidebar_state="expanded")
-st.markdown("""<style>
-.stApp {background:#0c1119;color:#e3edf9}
-[data-testid="stSidebar"] {background:#121c29;border-right:1px solid #29384b}
-[data-testid="stMetric"] {background:#152031;padding:18px;border:1px solid #2a384a;border-radius:12px}
-[data-testid="stMetricLabel"] {color:#b4c3d6}
-[data-testid="stMetricValue"] {color:#f0b653}
-h1,h2,h3 {color:#f2f6fc}
-[data-testid="stAlert"]{border-radius:8px}
-</style>""",unsafe_allow_html=True)
+# DESIGN BLOOMBERG
+st.markdown("""
+<style>
+.stApp {
+    background-color: #0b1017;
+    color: #ffffff;
+}
+[data-testid="stSidebar"] {
+    background-color: #111827;
+}
+h1, h2, h3 {
+    color: #ff9900 !important;
+}
+[data-testid="stMetricValue"] {
+    color: #ff9900;
+}
+[data-testid="stMetric"] {
+    background-color: #151e2b;
+    padding: 15px;
+    border-radius: 8px;
+    border: 1px solid #293241;
+}
+</style>
+""", unsafe_allow_html=True)
 
-try:
-    prices, volume = market()
-    nav, stats, allocations, fees = walkforward()
-except Exception as exc:
-    st.error(f"Impossible de charger le projet : {exc}")
-    st.info("Vérifie que data.csv se trouve à côté de dashboard.py et que les bibliothèques de requirements.txt sont installées.")
-    st.stop()
+BASE = Path(__file__).resolve().parent
 
-END = prices.index[-1]
-BEGIN = prices.index[0]
-DEBUT_TEST = nav.index[0]
+# IMPORTATION DES DONNEES
+@st.cache_data
+def charger_donnees():
 
-st.sidebar.markdown("## 📊 OBV | Quant Terminal")
-st.sidebar.caption("Market research · Portfolio risk")
-pages = ["Market Overview","Technical Analysis","Backtesting","Risk Management","Monte Carlo",
-         "Portfolio Optimization","Walk-Forward","Robustness Analysis","Stress Testing","Méthodologie"]
-page=st.sidebar.radio("NAVIGATION",pages)
-st.sidebar.divider()
-st.sidebar.caption(f"8 actions • {len(prices)} séances")
-st.sidebar.caption(f"Données au {END.strftime('%d/%m/%Y')}")
-st.sidebar.caption("Capital de référence : 100 000 €")
-st.sidebar.warning("Données historiques : aucune cotation en temps réel.")
+    df = read_project_excel(
+        BASE / "algo trading.xlsx",
+        usecols="A:D"
+    )
 
+    df.columns = [
+        "Action", "Date", "Cloture", "Volume"
+    ]
 
-def heading(title, sub):
-    st.title(title)
-    st.caption(sub)
+    df["Date"] = pd.to_datetime(df["Date"])
+
+    df = df.sort_values(["Action", "Date"])
+
+    df["Variation"] = (
+        df.groupby("Action")["Cloture"].diff()
+    )
+
+    df["Volume_signe"] = (
+        np.sign(df["Variation"]).fillna(0)
+        * df["Volume"]
+    )
+
+    df["OBV"] = (
+        df.groupby("Action")["Volume_signe"].cumsum()
+    )
+
+    df["MM20_OBV"] = (
+        df.groupby("Action")["OBV"].transform(
+            lambda x: x.rolling(20).mean()
+        )
+    )
+
+    return df
+
+df = charger_donnees()
+
+synthese = read_project_excel(
+    BASE / "Synthese_OBV.xlsx"
+)
+
+benchmark = read_project_excel(
+    BASE / "Comparaison_Benchmark.xlsx"
+)
+
+stats = read_project_excel(
+    BASE / "Performance_signaux.xlsx"
+)
+
+# TITRE PRINCIPAL
+st.title("OBV | QUANTITATIVE TERMINAL")
+
+st.caption(
+    "MARKET ANALYSIS • QUANTITATIVE RESEARCH"
+    " • VOLUME ANALYTICS"
+)
+
+st.caption(
+    "Source : Investing.com | Données au "
+    + df["Date"].max().strftime("%d/%m/%Y")
+)
+
+# MENU LATERAL
+st.sidebar.title("QUANT TERMINAL")
+st.sidebar.caption("Rapports recalculés à partir des données historiques : certains chiffres peuvent différer des exports Excel d’origine.")
+
+page = st.sidebar.radio(
+    "Navigation",
+    [
+        "Market Overview",
+        "Technical Analysis",
+        "Backtesting",
+        "Quantitative Research",
+        "Risk Management",
+        "Monte Carlo",
+        "Portfolio Optimization",
+        "Walk-Forward",
+        "Robustness Analysis",
+        "Stress Testing"
+    ]
+)
+
+action = st.sidebar.selectbox(
+    "Sélectionner une action",
+    df["Action"].unique()
+)
+
+# =====================================
+# PAGE 1 : MARKET OVERVIEW
+# =====================================
+
+if page == "Market Overview":
+
+    st.header("Market Overview")
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+
+    c1.metric("Actions", df["Action"].nunique())
+
+    c2.metric("Observations", len(df))
+
+    c3.metric(
+        "Bullish",
+        int((synthese["Score"] > 0).sum())
+    )
+
+    c4.metric(
+        "Neutral",
+        int((synthese["Score"] == 0).sum())
+    )
+
+    c5.metric(
+        "Bearish",
+        int((synthese["Score"] < 0).sum())
+    )
+
     st.divider()
 
+    st.subheader("Market Screener")
 
-def kpis(items):
-    cols=st.columns(len(items))
-    for c,(name,value) in zip(cols,items):c.metric(name,value)
+    classement = synthese.sort_values(
+        ["Score", "Pression volume (%)"],
+        ascending=False
+    )
+
+    st.dataframe(
+        classement,
+        hide_index=True,
+        use_container_width=True
+    )
+
+    fig = px.bar(
+        classement.sort_values("Pression volume (%)"),
+        x="Pression volume (%)",
+        y="Action",
+        orientation="h",
+        color="Pression volume (%)",
+        color_continuous_scale=[
+            "red", "gray", "limegreen"
+        ],
+        range_color=[-40, 40],
+        title="Volume Pressure Analytics"
+    )
+
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0b1017",
+        plot_bgcolor="#0b1017",
+        height=500
+    )
+
+    st.plotly_chart(fig, use_container_width=True)
+
+    fig2 = px.bar(
+        classement,
+        x="Action",
+        y="Performance 20j (%)",
+        color="Performance 20j (%)",
+        color_continuous_scale=[
+            "red", "gray", "limegreen"
+        ],
+        title="Performance des actions sur 20 séances"
+    )
+
+    fig2.update_layout(template="plotly_dark")
+
+    st.plotly_chart(fig2, use_container_width=True)
 
 
-def format_money(n):return f"{n:,.0f} €".replace(","," ")
+# =====================================
+# PAGE 2 : TECHNICAL ANALYSIS
+# =====================================
+
+elif page == "Technical Analysis":
+
+    st.header(action)
+
+    data = df[df["Action"] == action].copy()
+
+    dernier = synthese[
+        synthese["Action"] == action
+    ].iloc[0]
+
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric(
+        "Dernier cours",
+        f'{dernier["Cloture"]:.2f} €'
+    )
+
+    c2.metric(
+        "Performance 20j",
+        f'{dernier["Performance 20j (%)"]:.2f} %'
+    )
+
+    c3.metric(
+        "Volume Pressure",
+        f'{dernier["Pression volume (%)"]:.2f} %'
+    )
+
+    c4.metric(
+        "Score OBV",
+        int(dernier["Score"])
+    )
+
+    periode = st.radio(
+        "Période d'analyse",
+        ["1 mois", "3 mois", "6 mois", "1 an"],
+        horizontal=True,
+        index=3
+    )
+
+    jours = {
+        "1 mois": 21,
+        "3 mois": 63,
+        "6 mois": 126,
+        "1 an": len(data)
+    }
+
+    data = data.tail(jours[periode])
+
+    fig = make_subplots(
+        rows=3,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.06,
+        subplot_titles=[
+            "Cours de clôture",
+            "Volumes de transactions",
+            "On-Balance Volume"
+        ]
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=data["Date"],
+            y=data["Cloture"],
+            name="Cours",
+            line=dict(color="#00bfff")
+        ),
+        row=1, col=1
+    )
+
+    fig.add_trace(
+        go.Bar(
+            x=data["Date"],
+            y=data["Volume"],
+            name="Volume",
+            marker_color=np.where(
+                data["Variation"] > 0,
+                "#22c55e",
+                np.where(
+                    data["Variation"] < 0,
+                    "#ef4444",
+                    "#808080"
+                )
+            )
+        ),
+        row=2, col=1
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=data["Date"],
+            y=data["OBV"],
+            name="OBV",
+            line=dict(color="#22c55e")
+        ),
+        row=3, col=1
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=data["Date"],
+            y=data["MM20_OBV"],
+            name="MM20 OBV",
+            line=dict(color="#ff9900")
+        ),
+        row=3, col=1
+    )
+
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0b1017",
+        plot_bgcolor="#0b1017",
+        height=850,
+        hovermode="x unified"
+    )
+
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.subheader("Diagnostic quantitatif")
+
+    if dernier["Score"] > 0:
+        st.success(dernier["Diagnostic"])
+
+    elif dernier["Score"] < 0:
+        st.error(dernier["Diagnostic"])
+
+    else:
+        st.info("Signal neutre")
 
 
-def plot_style(fig,height=450):
-    fig.update_layout(template="plotly_dark",paper_bgcolor="#0c1119",plot_bgcolor="#0c1119",
-                      font=dict(color="#d9e5f3"),height=height,margin=dict(l=20,r=20,t=55,b=20))
-    return fig
+# =====================================
+# PAGE 3 : BACKTESTING
+# =====================================
+
+elif page == "Backtesting":
+
+    st.header("Historical Backtesting")
+
+    st.caption("Horizon : 63 séances boursières")
+
+    positif = benchmark.loc[
+        benchmark["Score"] == 2
+    ].iloc[0]
+
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric(
+        "Observations testées",
+        int(stats["Observations"].sum())
+    )
+
+    c2.metric(
+        "Rendement OBV +2",
+        f'{positif["Rendement_OBV"]:.2f} %'
+    )
+
+    c3.metric(
+        "Benchmark",
+        f'{positif["Rendement_Benchmark"]:.2f} %'
+    )
+
+    c4.metric(
+        "Surperformance",
+        f'{positif["Surperformance"]:.2f} pts'
+    )
+
+    fig = px.bar(
+        benchmark,
+        x="Score",
+        y=[
+            "Rendement_OBV",
+            "Rendement_Benchmark"
+        ],
+        barmode="group",
+        title="OBV vs Benchmark",
+        color_discrete_sequence=[
+            "#00bfff", "#ff9900"
+        ]
+    )
+
+    fig.update_layout(
+        template="plotly_dark",
+        height=500
+    )
+
+    st.plotly_chart(fig, use_container_width=True)
+
+    fig2 = px.bar(
+        benchmark,
+        x="Score",
+        y="Surperformance",
+        color="Surperformance",
+        color_continuous_scale=[
+            "red", "gray", "limegreen"
+        ],
+        range_color=[-4, 4],
+        title="Excess Return by OBV Score"
+    )
+
+    fig2.update_layout(template="plotly_dark")
+
+    st.plotly_chart(fig2, use_container_width=True)
+
+    st.subheader("Statistiques historiques")
+
+    st.dataframe(
+        stats,
+        hide_index=True,
+        use_container_width=True
+    )
+
+    st.subheader("Comparaison au benchmark")
+
+    st.dataframe(
+        benchmark,
+        hide_index=True,
+        use_container_width=True
+    )
 
 
-def drawdown(series):
-    curve=pd.concat([pd.Series([CAPITAL],index=[series.index[0]-pd.Timedelta(days=1)]),series]);return (curve / curve.cummax() -1)*100
+# =====================================
+# PAGE 4 : QUANTITATIVE RESEARCH
+# =====================================
 
-if page=="Market Overview":
-    heading("Market Overview","8 actions européennes | Analyse technique et sélection quantitative")
-    returns=prices.pct_change()
-    lastday=(prices.iloc[-1]/prices.iloc[-2]-1)*100
-    period=(prices.iloc[-1]/prices.iloc[0]-1)*100
-    rank=technical(prices,volume)
-    kpis([("Actions",str(prices.shape[1])),("Séances",str(len(prices))),("Dernière séance",END.strftime("%d/%m/%Y")),
-          ("Signaux +2",str(int((rank['Score']==2).sum())))])
-    st.subheader("Indices des prix — base 100")
-    base100=prices/prices.iloc[0]*100
-    fig=px.line(base100,labels={"value":"Indice base 100","Date":"Date","variable":"Action"})
-    st.plotly_chart(plot_style(fig,530),use_container_width=True)
-    table=pd.DataFrame({"Clôture (€)":prices.iloc[-1],"Variation jour (%)":lastday,"Variation période (%)":period,"Score technique":rank["Score"]})
-    st.subheader("Tableau des actifs")
-    st.dataframe(table.round(2),use_container_width=True)
+elif page == "Quantitative Research":
 
-elif page=="Technical Analysis":
-    heading("Technical Analysis | OBV","On-Balance Volume · Momentum · Pression des volumes")
-    asset=st.selectbox("Action",list(prices.columns))
-    window=st.select_slider("Fenêtre d'analyse (séances)",options=[10,20,30],value=20)
-    rank=technical(prices,volume,window)
-    selected_row=rank.loc[asset]
-    kpis([("Score",f"{selected_row['Score']:+.0f}"),("Momentum",f"{selected_row['Momentum (%)']:+.2f} %"),
-          ("Pression volume",f"{selected_row['Pression (%)']:+.2f} %"),("Volume dernière séance",f"{volume[asset].iloc[-1]:,.0f}".replace(","," "))])
-    close=prices[asset]
-    b=obv_path(close,volume[asset])
-    c1,c2=st.columns(2)
-    with c1:
-        fig=px.line(x=close.index,y=close.values,labels={"x":"Date","y":"Clôture (€)"},title="Cours de clôture")
-        st.plotly_chart(plot_style(fig,390),use_container_width=True)
-    with c2:
-        fig=go.Figure()
-        fig.add_trace(go.Scatter(x=b.index,y=b,name="OBV",line=dict(color="#e9b65d")))
-        fig.add_trace(go.Scatter(x=b.index,y=b.rolling(window).mean(),name=f"MM{window} de l'OBV",line=dict(color="#5faedf")))
-        fig.update_layout(title="OBV et moyenne mobile")
-        st.plotly_chart(plot_style(fig,390),use_container_width=True)
-    st.subheader("Classement des huit actions")
-    st.dataframe(rank.round(2),use_container_width=True)
-    st.info("Le classement OBV sélectionne quatre actions équipondérées. La pression des volumes est liée à l'OBV, mais n'est pas l'OBV cumulé lui-même.")
+    st.header("Quantitative Research")
 
-elif page=="Backtesting":
-    heading("Backtesting | Performance","Comparaison historique à capital initial identique et frais inclus")
-    kpis([("Capital initial",format_money(CAPITAL)),("Frais par euro négocié","0,10 %"),
-          ("Période test",f"{len(nav)} séances"),("Fréquence de rééquilibrage","21 séances")])
-    fig=px.line(nav,labels={"value":"Valeur (€)","Date":"Date","variable":"Stratégie"},title="Évolution des quatre portefeuilles")
-    fig.add_hline(y=CAPITAL,line_dash="dash",line_color="gray")
-    st.plotly_chart(plot_style(fig,540),use_container_width=True)
-    st.dataframe(stats[["Stratégie","Capital final (€)","Performance (%)","Volatilité (%)","Sharpe (rf=0)","Drawdown max (%)"]].round(2),
-                 hide_index=True,use_container_width=True)
-    st.caption("Ce backtest présente les résultats de la validation Walk-Forward. Il n'est pas comparable à une simulation recalibrée sur toute la période.")
+    st.subheader("Valeur ajoutée de l'OBV")
 
-elif page=="Risk Management":
-    heading("Risk Management","VaR historique · Expected Shortfall · Volatilité · Maximum Drawdown")
-    strategy=st.selectbox("Stratégie",STRATEGIES)
-    row=stats.set_index("Stratégie").loc[strategy]
-    kpis([("Volatilité annualisée",f"{row['Volatilité (%)']:.2f} %"),("Sharpe rf=0",f"{row['Sharpe (rf=0)']:.2f}"),
-          ("Drawdown maximal",f"{row['Drawdown max (%)']:.2f} %")])
-    kpis([("VaR 95 %, 1j",f"{row['VaR 95 % (1j)']:.2f} %"),("VaR 99 %, 1j",f"{row['VaR 99 % (1j)']:.2f} %"),
-          ("ES 95 %, 1j",f"{row['ES 95 % (1j)']:.2f} %"),("ES 99 %, 1j",f"{row['ES 99 % (1j)']:.2f} %")])
-    dd=drawdown(nav[strategy]); fig=go.Figure(go.Scatter(x=dd.index,y=dd,fill="tozeroy",line=dict(color="#f8788a"),name="Drawdown"))
-    fig.update_layout(title=f"Drawdown — {strategy}",yaxis_title="%")
-    st.plotly_chart(plot_style(fig),use_container_width=True)
-    daily=pd.concat([pd.Series([CAPITAL],index=[nav.index[0]-pd.Timedelta(days=1)]),nav[strategy]]).pct_change().dropna()*100
-    hist=px.histogram(daily,x=daily.values,nbins=30,title="Distribution des rendements journaliers (%)",labels={"x":"Rendement (%)"})
-    st.plotly_chart(plot_style(hist),use_container_width=True)
-    st.warning("VaR et ES historiques calculées sur une période courte ; elles ne constituent pas des limites de pertes garanties.")
+    backtest = read_project_excel(
+        BASE / "Backtesting_OBV.xlsx"
+    )
 
-elif page=="Monte Carlo":
-    heading("Monte Carlo | Cholesky","10 000 scénarios gaussiens multivariés · Horizon 63 séances · Allocation fixe")
-    seed=st.number_input("Graine reproductible",min_value=0,max_value=100000,value=42,step=1)
-    with st.spinner("Simulation des trajectoires corrélées…"):
-        mc,capitals=montecarlo(seed=int(seed),paths=10000,horizon=63)
-    strategy=st.selectbox("Stratégie simulée",STRATEGIES)
-    r=mc.set_index("Stratégie").loc[strategy]
-    kpis([("Capital moyen",format_money(r["Capital moyen (€)"])),("Probabilité de perte",f"{r['Prob. perte (%)']:.2f} %"),
-          ("VaR 95 %",format_money(r["VaR 95 % (€)"])),("ES 95 %",format_money(r["ES 95 % (€)"]))])
-    fig=px.histogram(x=capitals[strategy],nbins=70,labels={"x":"Capital final (€)","y":"Scénarios"},
-                     title=f"Distribution du capital final — {strategy}")
-    fig.add_vline(x=CAPITAL,line_dash="dash",line_color="#e9b65d")
-    st.plotly_chart(plot_style(fig,520),use_container_width=True)
-    st.dataframe(mc.round(2),hide_index=True,use_container_width=True)
-    st.warning("Simulation exploratoire sous hypothèse de rendements gaussiens et covariance historique constante. Ce recalcul à allocation fixe peut différer des simulations initiales du projet.")
+    momentum = backtest[
+        backtest["Rendement_20j"] > 1
+    ].copy()
 
-elif page=="Portfolio Optimization":
-    heading("Portfolio Optimization | Markowitz","Portefeuilles long-only · Pondération maximale 30 % · Taux sans risque supposé nul")
-    estimation=st.select_slider("Fenêtre d'estimation",options=[63,126,180,254],value=126)
-    h=prices.iloc[-min(estimation,len(prices)):]
-    mn,mx,mu,cov=optimisations(h)
-    assets=prices.columns
-    benchmark=pd.Series(1/len(assets),index=assets)
-    portfolio={"Benchmark":benchmark,"OBV":selected(h,volume.loc[h.index]),"Variance minimale":mn,"Sharpe maximal":mx}
-    table=[]
-    for name,w in portfolio.items():
-        vv=w.values; r=float(vv@mu)*100; sigma=float(np.sqrt(vv@cov@vv))*100
-        table.append({"Stratégie":name,"Rendement estimé (%)":r,"Volatilité estimée (%)":sigma,"Sharpe estimé":r/sigma if sigma>0 else np.nan})
-    perf=pd.DataFrame(table)
-    st.dataframe(perf.round(2),hide_index=True,use_container_width=True)
-    fig=px.scatter(perf,x="Volatilité estimée (%)",y="Rendement estimé (%)",text="Stratégie",color="Stratégie",size_max=15)
-    fig.update_traces(marker=dict(size=14),textposition="top center")
-    fig.update_layout(title="Positionnement rendement / risque")
-    st.plotly_chart(plot_style(fig,500),use_container_width=True)
-    which=st.selectbox("Afficher l'allocation",list(portfolio))
-    fig=px.bar(x=portfolio[which].index,y=portfolio[which].values*100,labels={"x":"Action","y":"Poids (%)"},title=f"Allocation — {which}")
-    st.plotly_chart(plot_style(fig),use_container_width=True)
-    st.warning("Optimisation sur une fenêtre d'estimation choisie : rendement et Sharpe sont des estimations in-sample, sensibles au bruit statistique.")
+    momentum["Modele"] = np.where(
+        momentum["Pression_volume"] > 5,
+        "Momentum confirmé par OBV",
+        "Momentum non confirmé"
+    )
 
-elif page=="Walk-Forward":
-    heading("Walk-Forward | Validation hors échantillon","126 séances de formation · Rééquilibrage toutes les 21 séances · Frais 0,10 %")
-    strategy=st.selectbox("Portefeuille",STRATEGIES)
-    row=stats.set_index("Stratégie").loc[strategy]
-    kpis([("Capital final",format_money(row["Capital final (€)"])),("Performance",f"{row['Performance (%)']:+.2f} %"),
-          ("Sharpe",f"{row['Sharpe (rf=0)']:.2f}"),("Drawdown maximal",f"{row['Drawdown max (%)']:.2f} %")])
-    fig=px.line(nav,labels={"value":"Capital (€)","Date":"Date","variable":"Stratégie"},title="Backtest Walk-Forward")
-    fig.add_hline(y=CAPITAL,line_dash="dash",line_color="gray")
-    st.plotly_chart(plot_style(fig,500),use_container_width=True)
-    latest=allocations[allocations["Date"]==allocations["Date"].max()]
-    ww=latest[latest["Stratégie"]==strategy]
-    c1,c2=st.columns(2)
-    with c1:
-        fig=px.bar(ww,x="Action",y="Poids (%)",title="Dernière allocation")
-        st.plotly_chart(plot_style(fig,410),use_container_width=True)
-    with c2:
-        f=fees[fees["Stratégie"]==strategy]
-        st.metric("Frais cumulés",format_money(f["Frais (€)"].sum()))
-        st.dataframe(f.round(2),hide_index=True,use_container_width=True)
-    st.caption("Décisions calculées sur J−126 à J−1 ; exécution hypothétique au cours de clôture de J. Aucun dividende, spread ou slippage supplémentaire modélisé.")
+    comparaison = momentum.groupby(
+        ["Date", "Modele"]
+    )["Rendement_futur_3m"].mean().unstack()
 
-elif page=="Robustness Analysis":
-    heading("Robustness Analysis","27 configurations · Fenêtres 10/20/30 · Rééquilibrages 10/21/42 · Frais 0,1/0,2/0,3 %")
-    df=robustness()
-    win=int((df["Surperformance (pts)"]>0).sum())
-    top=df.loc[df["Surperformance (pts)"].idxmax()]
-    kpis([("Configurations",str(len(df))),("Supérieures benchmark",f"{win}/{len(df)}"),
-          ("Meilleure surperformance",f"{top['Surperformance (pts)']:+.2f} pts")])
-    fee=st.select_slider("Frais (%)",options=[0.1,0.2,0.3],value=0.1)
-    matrix=df[np.isclose(df["Frais (%)"],fee)].pivot(index="Fenêtre (j)",columns="Rééquilibrage (j)",values="Surperformance (pts)")
-    fig=go.Figure(go.Heatmap(z=matrix.values,x=[str(x) for x in matrix.columns],y=[str(x) for x in matrix.index],
-                             colorscale="RdYlGn",zmid=0,text=np.round(matrix.values,2),texttemplate="%{text:+.2f}"))
-    fig.update_layout(title=f"Surperformance OBV vs benchmark — frais {fee:.1f} %",xaxis_title="Rééquilibrage (j)",yaxis_title="Signal (j)")
-    st.plotly_chart(plot_style(fig,470),use_container_width=True)
-    rebal=st.selectbox("Rééquilibrage pour l'analyse des frais",[10,21,42],index=1)
-    filtered=df[df["Rééquilibrage (j)"]==rebal].copy()
-    filtered["Fenêtre (j)"]=filtered["Fenêtre (j)"].astype(str)
-    fig=px.line(filtered,x="Frais (%)",y="Surperformance (pts)",color="Fenêtre (j)",markers=True,
-                title="Sensibilité à l'augmentation des frais")
-    fig.add_hline(y=0,line_dash="dash")
-    st.plotly_chart(plot_style(fig),use_container_width=True)
-    st.dataframe(df.round(2),hide_index=True,use_container_width=True)
-    st.warning("Les 27 configurations partagent le même historique : elles ne représentent pas 27 observations indépendantes. La meilleure configuration peut résulter d'un surajustement.")
+    comparaison = comparaison.dropna()
 
-elif page=="Stress Testing":
-    heading("Stress Testing | Portfolio Risk","Chocs déterministes hypothétiques · Quatre scénarios · Capital de référence 100 000 €")
-    effects,weights,shocks=stress()
-    scenario=st.selectbox("Scénario",effects.columns.tolist())
-    impact=effects[scenario].sort_values(ascending=False)
-    kpis([("Stratégie la plus résistante",str(impact.index[0])),("Perte / gain minimal",f"{impact.iloc[0]:+.2f} %"),
-          ("Impact le plus défavorable",f"{impact.iloc[-1]:+.2f} %")])
-    fig=px.bar(x=impact.index,y=impact.values,text=np.round(impact.values,2),labels={"x":"Stratégie","y":"Impact (%)"},
-               title=f"Comparaison des portefeuilles — {scenario}")
-    st.plotly_chart(plot_style(fig),use_container_width=True)
-    strategy=st.selectbox("Détail des contributions",list(weights.index))
-    contrib=(weights.loc[strategy]*shocks[scenario]).sort_values()
-    c=pd.DataFrame({"Action":contrib.index,"Poids (%)":weights.loc[strategy,contrib.index].values*100,
-                    "Choc (%)":shocks.loc[contrib.index,scenario].values,"Contribution (pts)":contrib.values})
-    fig=px.bar(c,x="Action",y="Contribution (pts)",title=f"Contribution au choc — {strategy}")
-    st.plotly_chart(plot_style(fig),use_container_width=True)
-    st.dataframe(c.round(2),hide_index=True,use_container_width=True)
-    st.subheader("Matrice complète")
-    st.dataframe(effects.round(2),use_container_width=True)
-    st.warning("Les scénarios sont choisis manuellement : ils ne représentent ni des prévisions ni des probabilités d'occurrence.")
+    if not comparaison.empty:
 
-else:
-    heading("Méthodologie & limites","Informations pour expliquer et défendre les résultats à l'oral")
-    st.markdown("""### Question de recherche
-    L'intégration des volumes de transaction, via une stratégie inspirée de l'OBV, améliore-t-elle la sélection des actions par rapport à un benchmark équipondéré ?
+        confirme = comparaison[
+            "Momentum confirmé par OBV"
+        ].mean()
 
-    ### Données
-    Huit actions, cours quotidiens de clôture et volumes historiques. Les données proviennent du classeur académique du projet, et **ne sont pas actualisées automatiquement**.
+        non_confirme = comparaison[
+            "Momentum non confirmé"
+        ].mean()
 
-    ### Construction du modèle
-    - Calcul du momentum sur 20 séances et de la pression des volumes : somme des volumes signés divisée par le volume total sur 20 séances.
-    - Attribution d'un score de **−2 à +2**, puis classement par score, pression et momentum.
-    - Sélection des quatre premières actions, à **25 % chacune**, pour le portefeuille OBV.
-    - Comparaison avec un portefeuille équipondéré sur huit actions et deux allocations de Markowitz.
+        c1, c2, c3, c4 = st.columns(4)
 
-    ### Validation
-    - Estimation des paramètres jusqu'à la veille de la date de rééquilibrage, sur **126 séances**.
-    - Rééquilibrage toutes les **21 séances**, frais de **0,10 % par euro négocié**.
-    - Comparaison des performances, risques, allocations, robustesse et stress tests.
+        c1.metric("Dates communes", len(comparaison))
+        c2.metric("Momentum + OBV", f"{confirme:.2f} %")
+        c3.metric("Non confirmé", f"{non_confirme:.2f} %")
+        c4.metric(
+            "Valeur ajoutée",
+            f"{confirme - non_confirme:.2f} pt"
+        )
 
-    ### Limites
-    - Exécution supposée possible à la clôture du jour de transaction ; pas de slippage, spread ni dividendes explicites.
-    - Période hors échantillon courte et univers de huit actions seulement.
-    - Hypothèse gaussienne et paramètres historiques pour Monte Carlo ; **ce sont des simulations**, pas des prévisions.
-    - Risque de surajustement quand on sélectionne les paramètres les plus rentables.
+        recherche = comparaison.mean().reset_index()
 
-    **Attention :** cette application a été reconstruite pour le partage en ligne à partir de la base historique et du code du modèle transmis dans la conversation. Elle n'est pas une copie à l'identique du `dashboard.py` local initial. Les simulations Monte Carlo et certaines visualisations sont recalculées et peuvent différer de celles du dashboard original.
+        recherche.columns = ["Modele", "Rendement"]
+
+        fig = px.bar(
+            recherche,
+            x="Modele",
+            y="Rendement",
+            color="Modele",
+            color_discrete_sequence=[
+                "#22c55e", "#00bfff"
+            ],
+            title="Valeur ajoutée de l'OBV"
+        )
+
+        fig.update_layout(template="plotly_dark")
+
+        st.plotly_chart(
+            fig,
+            use_container_width=True
+        )
+
+    st.subheader("Méthodologie du scoring")
+
+    st.latex(
+        r"PV_{20}="
+        r"\frac{OBV_t-OBV_{t-20}}"
+        r"{\sum_{i=t-19}^{t}V_i}"
+        r"\times100"
+    )
+
+    st.markdown("""
+    | Score | Diagnostic |
+    |---|---|
+    | +2 | Confirmation haussière |
+    | +1 | Divergence haussière |
+    | 0 | Neutre |
+    | -1 | Divergence baissière |
+    | -2 | Confirmation baissière |
     """)
 
+    st.subheader("Limites du modèle")
+
+    st.markdown("""
+    - Une seule année de données historiques.
+    - Chevauchement des fenêtres de backtesting.
+    - Absence de frais et de dividendes.
+    - Seuils non validés hors échantillon.
+    - Valeur prédictive additionnelle non démontrée.
+    """)
+
+# =====================================
+# PAGE 5 : RISK MANAGEMENT
+# =====================================
+
+elif page == "Risk Management":
+
+    st.header("Risk Management")
+
+    st.caption(
+        "Market Risk Analytics | "
+        "VaR | Expected Shortfall | Drawdown"
+    )
+
+    # Chargement des resultats
+    risk = read_project_excel(
+        BASE / "Risk_Management.xlsx"
+    )
+
+    portfolio = read_project_excel(
+        BASE / "Portefeuille_Journalier.xlsx",
+        index_col=0
+    )
+
+    portfolio.index = pd.to_datetime(portfolio.index)
+
+    # Selection de la strategie
+    strategie = st.selectbox(
+        "Selectionner une strategie",
+        risk["Strategie"].tolist()
+    )
+
+    data = risk[
+        risk["Strategie"] == strategie
+    ].iloc[0]
+
+    # Indicateurs principaux
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric(
+        "Performance",
+        f'{data["Performance (%)"]:.2f} %'
+    )
+
+    c2.metric(
+        "Volatilite annualisee",
+        f'{data["Volatilite annuelle (%)"]:.2f} %'
+    )
+
+    c3.metric(
+        "Sharpe Ratio",
+        f'{data["Sharpe"]:.2f}'
+    )
+
+    c4.metric(
+        "Maximum Drawdown",
+        f'{data["Max Drawdown (%)"]:.2f} %'
+    )
+
+    st.divider()
+
+    # Value at Risk
+    st.subheader("Value at Risk & Expected Shortfall")
+
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric(
+        "VaR 95 % - 1 jour",
+        f'{data["VaR 95 (%)"]:.2f} %'
+    )
+
+    c2.metric(
+        "VaR 99 % - 1 jour",
+        f'{data["VaR 99 (%)"]:.2f} %'
+    )
+
+    c3.metric(
+        "ES 95 % - 1 jour",
+        f'{data["ES 95 (%)"]:.2f} %'
+    )
+
+    c4.metric(
+        "ES 99 % - 1 jour",
+        f'{data["ES 99 (%)"]:.2f} %'
+    )
+
+    st.info(
+        "Indicateurs calcules sur les rendements "
+        "historiques journaliers. Les estimations "
+        "ne garantissent pas les pertes futures."
+    )
+
+    # Graphique du Drawdown
+    st.subheader("Drawdown Analysis")
+
+    valeurs = portfolio[strategie].dropna()
+
+    drawdown = (
+        valeurs / valeurs.cummax() - 1
+    ) * 100
+
+    fig = go.Figure()
+
+    fig.add_trace(
+        go.Scatter(
+            x=drawdown.index,
+            y=drawdown,
+            fill="tozeroy",
+            line=dict(color="#ef4444", width=2),
+            fillcolor="rgba(239,68,68,0.2)",
+            name="Drawdown"
+        )
+    )
+
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0b1017",
+        plot_bgcolor="#0b1017",
+        height=450,
+        title=f"Drawdown - {strategie}",
+        xaxis_title="Date",
+        yaxis_title="Drawdown (%)"
+    )
+
+    st.plotly_chart(
+        fig,
+        use_container_width=True
+    )
+
+    st.divider()
+
+    st.subheader("Comparaison des strategies")
+
+    st.dataframe(
+        risk,
+        hide_index=True,
+        use_container_width=True
+    )
+
+# =====================================
+# PAGE 6 : MONTE CARLO
+# =====================================
+
+elif page == "Monte Carlo":
+
+    st.header("Monte Carlo Simulation")
+
+    st.caption(
+        "10 000 simulations | Horizon : 63 séances "
+        "| Décomposition de Cholesky"
+    )
+
+    fichier = BASE / "Monte_Carlo_Resultats.xlsx"
+
+    if not virtual_excel_exists(fichier):
+        st.error(
+            "Fichier Monte_Carlo_Resultats.xlsx introuvable."
+        )
+        st.stop()
+
+    mc = read_project_excel(fichier)
+
+    # Selection du portefeuille
+    portefeuille = st.selectbox(
+        "Sélectionner un portefeuille",
+        mc["Portefeuille"].tolist(),
+        key="mc_portefeuille"
+    )
+
+    data = mc[
+        mc["Portefeuille"] == portefeuille
+    ].iloc[0]
+
+    st.subheader("Simulation à trois mois")
+
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric(
+        "Capital moyen",
+        f'{data["Capital moyen"]:,.0f} €'
+    )
+
+    c2.metric(
+        "Rendement moyen",
+        f'{data["Rendement moyen (%)"]:.2f} %'
+    )
+
+    c3.metric(
+        "Probabilité de perte",
+        f'{data["Probabilite de perte (%)"]:.2f} %'
+    )
+
+    c4.metric(
+        "Capital médian",
+        f'{data["Capital median"]:,.0f} €'
+    )
+
+    st.divider()
+
+    st.subheader("Market Risk Analytics")
+
+    c1, c2, c3 = st.columns(3)
+
+    c1.metric(
+        "VaR 95 % - 3 mois",
+        f'{data["VaR 95 (EUR)"]:,.0f} €'
+    )
+
+    c2.metric(
+        "VaR 99 % - 3 mois",
+        f'{data["VaR 99 (EUR)"]:,.0f} €'
+    )
+
+    c3.metric(
+        "Expected Shortfall 95 %",
+        f'{data["ES 95 (EUR)"]:,.0f} €'
+    )
+
+    st.divider()
+
+    # Scenarios pessimistes et optimistes
+    st.subheader("Scenario Analysis")
+
+    scenarios = pd.DataFrame({
+        "Scénario": [
+            "Pessimiste (P5)",
+            "Médian (P50)",
+            "Optimiste (P95)"
+        ],
+        "Capital final": [
+            data["Scenario pessimiste P5"],
+            data["Capital median"],
+            data["Scenario optimiste P95"]
+        ]
+    })
+
+    fig = px.bar(
+        scenarios,
+        x="Scénario",
+        y="Capital final",
+        color="Scénario",
+        color_discrete_sequence=[
+            "#ef4444",
+            "#ff9900",
+            "#22c55e"
+        ],
+        title="Distribution des scénarios"
+    )
+
+    fig.add_hline(
+        y=100000,
+        line_dash="dash",
+        line_color="white",
+        annotation_text="Capital initial"
+    )
+
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0b1017",
+        plot_bgcolor="#0b1017",
+        height=450,
+        showlegend=False
+    )
+
+    st.plotly_chart(
+        fig,
+        use_container_width=True
+    )
+
+    # Graphiques issus de main.py
+    st.subheader("Trajectoires simulées")
+
+    graphique = BASE / "Monte_Carlo_Cholesky.png"
+
+    if graphique.exists():
+        st.image(str(graphique), use_container_width=True)
+    else:
+        fig_trajectoires, _ = dynamic_mc_charts()
+        st.plotly_chart(fig_trajectoires, use_container_width=True)
+
+    st.subheader("Distribution du capital final")
+
+    distribution = BASE / "Distribution_Monte_Carlo.png"
+
+    if distribution.exists():
+        st.image(
+            str(distribution),
+            use_container_width=True
+        )
+    else:
+        _, fig_distribution = dynamic_mc_charts()
+        st.plotly_chart(fig_distribution, use_container_width=True)
+
+    st.divider()
+
+    st.subheader("Comparaison des portefeuilles")
+
+    st.dataframe(
+        mc.round(2),
+        hide_index=True,
+        use_container_width=True
+    )
+
+    st.info(
+        "Les résultats reposent sur les rendements "
+        "et covariances historiques. Les simulations "
+        "ne constituent pas des prévisions garanties."
+    )
+
+# =====================================
+# PAGE 7 : PORTFOLIO OPTIMIZATION
+# =====================================
+
+elif page == "Portfolio Optimization":
+
+    st.header("Portfolio Optimization | Markowitz")
+
+    st.caption(
+        "Efficient Frontier | Minimum Variance | Maximum Sharpe"
+    )
+
+    fichier = BASE / "Optimisation_Markowitz.xlsx"
+
+    if not virtual_excel_exists(fichier):
+        st.error("Fichier Optimisation_Markowitz.xlsx introuvable.")
+        st.stop()
+
+    # Chargement des résultats
+    perf = read_project_excel(
+        fichier, sheet_name="Performances"
+    )
+
+    poids = read_project_excel(
+        fichier, sheet_name="Poids", index_col=0
+    )
+
+    frontiere = read_project_excel(
+        fichier, sheet_name="Frontiere"
+    )
+
+    # Sélection du portefeuille
+    strategie = st.selectbox(
+        "Sélectionner un portefeuille",
+        perf["Portefeuille"].tolist(),
+        key="markowitz_strategie"
+    )
+
+    data = perf[
+        perf["Portefeuille"] == strategie
+    ].iloc[0]
+
+    c1, c2, c3 = st.columns(3)
+
+    c1.metric(
+        "Rendement annuel estimé",
+        f'{data["Rendement annuel estime (%)"]:.2f} %'
+    )
+
+    c2.metric(
+        "Volatilité annualisée",
+        f'{data["Volatilite annuelle (%)"]:.2f} %'
+    )
+
+    c3.metric(
+        "Ratio de Sharpe estimé",
+        f'{data["Sharpe"]:.2f}'
+    )
+
+    st.divider()
+
+    # Frontière efficiente
+    st.subheader("Efficient Frontier")
+
+    fig = go.Figure()
+
+    fig.add_trace(go.Scatter(
+        x=frontiere["Volatilite"],
+        y=frontiere["Rendement"],
+        mode="lines",
+        name="Frontière efficiente",
+        line=dict(color="#22c55e", width=3)
+    ))
+
+    for _, ligne in perf.iterrows():
+
+        fig.add_trace(go.Scatter(
+            x=[ligne["Volatilite annuelle (%)"]],
+            y=[ligne["Rendement annuel estime (%)"]],
+            mode="markers+text",
+            name=ligne["Portefeuille"],
+            text=[ligne["Portefeuille"]],
+            textposition="top center",
+            marker=dict(size=12)
+        ))
+
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0b1017",
+        plot_bgcolor="#0b1017",
+        height=600,
+        xaxis_title="Volatilité annualisée (%)",
+        yaxis_title="Rendement annuel estimé (%)"
+    )
+
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.divider()
+
+    # Allocation du portefeuille
+    st.subheader("Portfolio Allocation")
+
+    allocation = poids[strategie].sort_values()
+
+    fig2 = px.bar(
+        x=allocation.values,
+        y=allocation.index,
+        orientation="h",
+        labels={
+            "x": "Pondération (%)",
+            "y": "Action"
+        },
+        title="Allocation optimale des actifs"
+    )
+
+    fig2.update_traces(marker_color="#ff9900")
+
+    fig2.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0b1017",
+        plot_bgcolor="#0b1017",
+        height=450
+    )
+
+    st.plotly_chart(fig2, use_container_width=True)
+
+    # Allocation en euros
+    allocation_euros = pd.DataFrame({
+        "Action": allocation.index,
+        "Poids (%)": allocation.values,
+        "Montant (€)": allocation.values * 1000
+    })
+
+    st.dataframe(
+        allocation_euros,
+        hide_index=True,
+        use_container_width=True
+    )
+
+    st.divider()
+
+    st.subheader("Comparaison des portefeuilles")
+
+    st.dataframe(
+        perf.round(2),
+        hide_index=True,
+        use_container_width=True
+    )
+
+    st.warning(
+        "Les rendements sont estimés sur les données "        "historiques. Ces allocations doivent être "
+        "évaluées hors échantillon avant toute "
+        "interprétation prospective."
+    )
+
+# =====================================
+# PAGE 8 : WALK-FORWARD BACKTESTING
+# =====================================
+
+elif page == "Walk-Forward":
+
+    st.header("Walk-Forward Backtesting")
+
+    st.caption(
+        "Rolling Window | Out-of-Sample Validation "
+        "| Dynamic Portfolio Allocation"
+    )
+
+    fichier = BASE / "Walk_Forward_Resultats.xlsx"
+
+    if not virtual_excel_exists(fichier):
+        st.error("Fichier Walk_Forward_Resultats.xlsx introuvable.")
+        st.stop()
+
+    # CHARGEMENT DES RESULTATS
+
+    performances = read_project_excel(
+        fichier, sheet_name="Performance"
+    )
+
+    valeurs = read_project_excel(
+        fichier, sheet_name="Valeurs",
+        index_col=0
+    )
+
+    allocations = read_project_excel(
+        fichier, sheet_name="Allocations"
+    )
+
+    frais = read_project_excel(
+        fichier, sheet_name="Frais"
+    )
+
+    valeurs.index = pd.to_datetime(valeurs.index)
+    allocations["Date"] = pd.to_datetime(
+        allocations["Date"]
+    )
+    frais["Date"] = pd.to_datetime(frais["Date"])
+
+    # SELECTION DE LA STRATEGIE
+
+    strategie = st.selectbox(
+        "Sélectionner une stratégie",
+        performances["Strategie"].tolist(),
+        key="walkforward_strategie"
+    )
+
+    data = performances[
+        performances["Strategie"] == strategie
+    ].iloc[0]
+
+    # KPI
+
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric(
+        "Capital final",
+        f'{data["Capital final"]:,.2f} €'
+    )
+
+    c2.metric(
+        "Performance",
+        f'{data["Performance (%)"]:.2f} %'
+    )
+
+    c3.metric(
+        "Sharpe Ratio",
+        f'{data["Sharpe"]:.2f}'
+    )
+
+    c4.metric(
+        "Maximum Drawdown",
+        f'{data["Max Drawdown (%)"]:.2f} %'
+    )
+
+    st.divider()
+
+    # COMPARAISON DES STRATEGIES
+
+    st.subheader("Portfolio Performance Comparison")
+
+    fig = go.Figure()
+
+    couleurs = {
+        "Benchmark": "#3b82f6",
+        "OBV": "#ff9900",
+        "Variance minimale": "#22c55e",
+        "Sharpe maximal": "#ef4444"
+    }
+
+    for nom in valeurs.columns:
+
+        fig.add_trace(
+            go.Scatter(
+                x=valeurs.index,
+                y=valeurs[nom],
+                mode="lines",
+                name=nom,
+                line=dict(
+                    color=couleurs.get(nom, "#ffffff"),
+                    width=3 if nom == strategie else 1.5
+                )
+            )
+        )
+
+    fig.add_hline(
+        y=100000,
+        line_dash="dash",
+        line_color="gray",
+        annotation_text="Capital initial"
+    )
+
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0b1017",
+        plot_bgcolor="#0b1017",
+        height=550,
+        xaxis_title="Date",
+        yaxis_title="Capital (€)",
+        hovermode="x unified"
+    )
+
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.divider()
+
+    # PERFORMANCE COMPAREE
+
+    st.subheader("Performance Ranking")
+
+    classement = performances.sort_values(
+        "Performance (%)",
+        ascending=False
+    )
+
+    fig2 = px.bar(
+        classement,
+        x="Strategie",
+        y="Performance (%)",
+        color="Performance (%)",
+        color_continuous_scale=[
+            "#ef4444",
+            "#ff9900",
+            "#22c55e"
+        ],
+        title="Rendement réalisé des stratégies"
+    )
+
+    fig2.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0b1017",
+        plot_bgcolor="#0b1017",
+        height=450
+    )
+
+    st.plotly_chart(fig2, use_container_width=True)
+
+    st.divider()
+
+    # DRAWDOWN
+
+    st.subheader("Drawdown Analysis")
+
+    nav = valeurs[strategie].dropna()
+
+    drawdown = (
+        nav / nav.cummax() - 1
+    ) * 100
+
+    fig3 = go.Figure()
+
+    fig3.add_trace(
+        go.Scatter(
+            x=drawdown.index,
+            y=drawdown,
+            fill="tozeroy",
+            name="Drawdown",
+            line=dict(color="#ef4444"),
+            fillcolor="rgba(239,68,68,0.20)"
+        )
+    )
+
+    fig3.update_layout(
+        template="plotly_dark",
+        height=400,
+        yaxis_title="Drawdown (%)"
+    )
+
+    st.plotly_chart(fig3, use_container_width=True)
+
+    st.divider()
+
+    # DERNIERE ALLOCATION
+
+    st.subheader("Latest Portfolio Allocation")
+
+    derniere_date = allocations["Date"].max()
+
+    derniere_allocation = allocations[
+        (allocations["Date"] == derniere_date)
+        & (allocations["Strategie"] == strategie)
+    ].copy()
+
+    st.caption(
+        "Dernier rééquilibrage : "
+        + derniere_date.strftime("%d/%m/%Y")
+    )
+
+    fig4 = px.bar(
+        derniere_allocation,
+        x="Poids (%)",
+        y="Action",
+        orientation="h",
+        title=f"Allocation - {strategie}"
+    )
+
+    fig4.update_traces(marker_color="#ff9900")
+
+    fig4.update_layout(
+        template="plotly_dark",
+        height=450
+    )
+
+    st.plotly_chart(fig4, use_container_width=True)
+
+    st.divider()
+
+    # FRAIS DE TRANSACTION
+
+    st.subheader("Transaction Costs")
+
+    frais_strategie = frais[
+        frais["Strategie"] == strategie
+    ].copy()
+
+    frais_totaux = frais_strategie["Frais EUR"].sum()
+
+    st.metric(
+        "Frais de transaction cumulés",
+        f"{frais_totaux:,.2f} €"
+    )
+
+    st.dataframe(
+        frais_strategie,
+        hide_index=True,
+        use_container_width=True
+    )
+
+    st.divider()
+
+    st.subheader("Performance Summary")
+
+    st.dataframe(
+        performances.round(2),
+        hide_index=True,
+        use_container_width=True
+    )
+
+    st.info(
+        "Validation glissante avec 126 séances "
+        "d'estimation et rééquilibrage toutes les "
+        "21 séances pour le scénario de référence. "
+        "Résultats historiques, hors dividendes "
+        "et sous hypothèses simplifiées d'exécution."
+    )
+
+# =====================================
+# PAGE 9 : ROBUSTNESS ANALYSIS
+# =====================================
+
+elif page == "Robustness Analysis":
+
+    st.header("Robustness Analysis | OBV")
+
+    st.caption(
+        "Parameter Sensitivity | Transaction Costs "
+        "| 27 Configurations"
+    )
+
+    fichier = BASE / "Robustesse_OBV_27_configurations.xlsx"
+
+    if not virtual_excel_exists(fichier):
+        st.error(
+            "Fichier Robustesse_OBV_27_configurations.xlsx "
+            "introuvable."
+        )
+        st.stop()
+
+    # 1. CHARGEMENT DES RESULTATS
+
+    robustesse = read_project_excel(
+        fichier,
+        sheet_name="27 configurations"
+    )
+
+    synthese_robustesse = read_project_excel(
+        fichier,
+        sheet_name="Synthese"
+    )
+
+    # 2. INDICATEURS PRINCIPAUX
+
+    gagnantes = int(
+        (robustesse["Surperformance (pts)"] > 0).sum()
+    )
+
+    total = len(robustesse)
+
+    meilleure = robustesse.loc[
+        robustesse["Surperformance (pts)"].idxmax()
+    ]
+
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric("Configurations", total)
+
+    c2.metric(
+        "Configurations gagnantes",
+        f"{gagnantes}/{total}"
+    )
+
+    c3.metric(
+        "Meilleure surperformance",
+        f'{meilleure["Surperformance (pts)"]:+.2f} pts'
+    )
+
+    c4.metric(
+        "Taux de configurations gagnantes",
+        f"{100 * gagnantes / total:.1f} %"
+    )
+
+    st.divider()
+
+    # 3. SELECTION DES FRAIS
+
+    st.subheader("Parameter Sensitivity")
+
+    frais_disponibles = sorted(
+        robustesse["Frais (%)"].unique()
+    )
+
+    frais_choisis = st.selectbox(
+        "Frais de transaction (%)",
+        frais_disponibles,
+        format_func=lambda x: f"{x:.2f} %",
+        key="robustesse_frais"
+    )
+
+    donnees = robustesse[
+        np.isclose(
+            robustesse["Frais (%)"],
+            frais_choisis
+        )
+    ]
+
+    # 4. CARTE THERMIQUE
+
+    matrice = donnees.pivot(
+        index="Fenetre signal",
+        columns="Reequilibrage",
+        values="Surperformance (pts)"
+    )
+
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=matrice.values,
+            x=[str(x) for x in matrice.columns],
+            y=[str(y) for y in matrice.index],
+            colorscale="RdYlGn",
+            zmid=0,
+            texttemplate="%{z:+.2f}",
+            textfont=dict(size=15),
+            colorbar=dict(
+                title="Surperformance"
+            ),
+            hovertemplate=(
+                "Fenêtre : %{y} séances"
+                "<br>Rééquilibrage : %{x} séances"
+                "<br>Surperformance : %{z:+.2f} pts"
+                "<extra></extra>"
+            )
+        )
+    )
+
+    fig.update_layout(
+        title="OBV vs Benchmark | Sensibilité des paramètres",
+        template="plotly_dark",
+        paper_bgcolor="#0b1017",
+        plot_bgcolor="#0b1017",
+        height=450,
+        xaxis_title="Rééquilibrage (séances)",
+        yaxis_title="Fenêtre de signal (séances)"
+    )
+
+    st.plotly_chart(
+        fig,
+        use_container_width=True
+    )
+
+    st.info(
+        "Vert : surperformance positive. "
+        "Rouge : sous-performance. "
+        "Toutes les configurations sont testées "
+        "sur la même période historique."
+    )
+
+    st.divider()
+
+    # 5. SENSIBILITE AUX FRAIS
+
+    st.subheader("Transaction Cost Sensitivity")
+
+    frequence = st.selectbox(
+        "Fréquence de rééquilibrage",
+        sorted(robustesse["Reequilibrage"].unique()),
+        index=1,
+        key="robustesse_rebal"
+    )
+
+    frais_data = robustesse[
+        robustesse["Reequilibrage"] == frequence
+    ].copy()
+
+    fig2 = px.line(
+        frais_data,
+        x="Frais (%)",
+        y="Surperformance (pts)",
+        color="Fenetre signal",
+        markers=True,
+        title="Impact des frais sur la surperformance"
+    )
+
+    fig2.add_hline(
+        y=0,
+        line_dash="dash",
+        line_color="gray"
+    )
+
+    fig2.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0b1017",
+        plot_bgcolor="#0b1017",
+        height=450,
+        xaxis_title="Frais de transaction (%)",
+        yaxis_title="Surperformance (points)"
+    )
+
+    st.plotly_chart(
+        fig2,
+        use_container_width=True
+    )
+
+    st.divider()
+
+    # 6. CLASSEMENT DES CONFIGURATIONS
+
+    st.subheader("Configuration Ranking")
+
+    classement_robustesse = robustesse.sort_values(
+        "Surperformance (pts)",
+        ascending=False
+    )
+
+    st.dataframe(
+        classement_robustesse.round(2),
+        hide_index=True,
+        use_container_width=True
+    )
+
+    # 7. SYNTHESE
+
+    st.subheader("Robustness Summary")
+
+    st.dataframe(
+        synthese_robustesse.round(2),
+        hide_index=True,
+        use_container_width=True
+    )
+
+    st.warning(
+        "Une surperformance historique ne garantit "
+        "pas une surperformance future. "
+        "Les 27 configurations ne constituent pas "
+        "27 expériences indépendantes."
+    )
+
+# =====================================
+# PAGE 10 : STRESS TESTING
+# =====================================
+
+elif page == "Stress Testing":
+
+    st.header("Stress Testing | Portfolio Risk")
+
+    st.caption(
+        "Scenario Analysis | Market Shocks "
+        "| Portfolio Losses | 100 000 EUR"
+    )
+
+    fichier = BASE / "Stress_Test_OBV.xlsx"
+
+    if not virtual_excel_exists(fichier):
+        st.error("Fichier Stress_Test_OBV.xlsx introuvable.")
+        st.stop()
+
+    # 1. CHARGEMENT DES RESULTATS
+
+    resultats_stress = read_project_excel(
+        fichier,
+        sheet_name="Resultats"
+    )
+
+    allocations_stress = read_project_excel(
+        fichier,
+        sheet_name="Allocations",
+        index_col=0
+    )
+
+    chocs_stress = read_project_excel(
+        fichier,
+        sheet_name="Chocs",
+        index_col=0
+    )
+
+    # 2. SELECTION DU SCENARIO
+
+    scenario = st.selectbox(
+        "Sélectionner un scénario de stress",
+        resultats_stress["Scenario"].unique(),
+        key="stress_scenario"
+    )
+
+    donnees_stress = resultats_stress[
+        resultats_stress["Scenario"] == scenario
+    ].copy()
+
+    donnees_stress = donnees_stress.sort_values(
+        "Impact (%)",
+        ascending=False
+    )
+
+    # 3. INDICATEURS PRINCIPAUX
+
+    meilleur = donnees_stress.iloc[0]
+    pire = donnees_stress.iloc[-1]
+
+    c1, c2, c3 = st.columns(3)
+
+    c1.metric(
+        "Portefeuille le plus résistant",
+        meilleur["Strategie"]
+    )
+
+    c2.metric(
+        "Impact le plus faible",
+        f'{meilleur["Impact (%)"]:+.2f} %'
+    )
+
+    c3.metric(
+        "Impact le plus défavorable",
+        f'{pire["Impact (%)"]:+.2f} %'
+    )
+
+    st.divider()
+
+    # 4. COMPARAISON DES PORTEFEUILLES
+
+    st.subheader("Portfolio Stress Comparison")
+
+    fig = px.bar(
+        donnees_stress,
+        x="Strategie",
+        y="Impact (%)",
+        color="Strategie",
+        text="Impact (%)",
+        title=f"Impact du scénario : {scenario}"
+    )
+
+    fig.update_traces(
+        texttemplate="%{y:+.2f} %",
+        textposition="outside"
+    )
+
+    fig.add_hline(
+        y=0,
+        line_color="gray",
+        line_dash="dash"
+    )
+
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0b1017",
+        plot_bgcolor="#0b1017",
+        height=480,
+        showlegend=False,
+        xaxis_title="Stratégie",
+        yaxis_title="Impact sur le portefeuille (%)"
+    )
+
+    st.plotly_chart(
+        fig,
+        use_container_width=True
+    )
+
+    # 5. IMPACT EN EUROS
+
+    st.subheader("Capital After Market Shock")
+
+    st.dataframe(
+        donnees_stress[
+            [
+                "Strategie",
+                "Impact (%)",
+                "P&L (EUR)",
+                "Capital apres choc"
+            ]
+        ].round(2),
+        hide_index=True,
+        use_container_width=True
+    )
+
+    st.divider()
+
+    # 6. EXPOSITION PAR ACTION
+
+    st.subheader("Risk Contribution by Asset")
+
+    strategie_stress = st.selectbox(
+        "Portefeuille à analyser",
+        donnees_stress["Strategie"].tolist(),
+        key="stress_strategie"
+    )
+
+    if (
+        strategie_stress in allocations_stress.index
+        and scenario in chocs_stress.columns
+    ):
+
+        poids_stress = pd.to_numeric(
+            allocations_stress.loc[strategie_stress],
+            errors="coerce"
+        ).fillna(0)
+
+        variations_stress = pd.to_numeric(
+            chocs_stress[scenario],
+            errors="coerce"
+        ).reindex(poids_stress.index).fillna(0)
+
+        # Poids en fractions, chocs en pourcentage.
+        contributions = (
+            poids_stress * variations_stress
+        )
+
+        contribution_df = pd.DataFrame({
+            "Action": poids_stress.index,
+            "Poids (%)": poids_stress.values * 100,
+            "Choc (%)": variations_stress.values,
+            "Contribution (pts)": contributions.values
+        })
+
+        fig2 = px.bar(
+            contribution_df,
+            x="Action",
+            y="Contribution (pts)",
+            color="Contribution (pts)",
+            color_continuous_scale="RdYlGn",
+            title="Contribution de chaque action au choc"
+        )
+
+        fig2.update_layout(
+            template="plotly_dark",
+            paper_bgcolor="#0b1017",
+            plot_bgcolor="#0b1017",
+            height=450,
+            xaxis_title="Action",
+            yaxis_title="Contribution au rendement (points)"
+        )
+
+        st.plotly_chart(
+            fig2,
+            use_container_width=True
+        )
+
+        st.dataframe(
+            contribution_df.round(2),
+            hide_index=True,
+            use_container_width=True
+        )
+
+    st.divider()
+
+    # 7. MATRICE DE TOUS LES SCENARIOS
+
+    st.subheader("Stress Testing Matrix")
+
+    matrice_stress = resultats_stress.pivot(
+        index="Scenario",
+        columns="Strategie",
+        values="Impact (%)"
+    )
+
+    fig3 = go.Figure(
+        data=go.Heatmap(
+            z=matrice_stress.values,
+            x=matrice_stress.columns.tolist(),
+            y=matrice_stress.index.tolist(),
+            colorscale="RdYlGn",
+            zmid=0,
+            texttemplate="%{z:.2f} %",
+            colorbar=dict(title="Impact (%)")
+        )
+    )
+
+    fig3.update_layout(
+        template="plotly_dark",
+        height=480,
+        title="Comparaison de tous les scénarios"
+    )
+
+    st.plotly_chart(
+        fig3,
+        use_container_width=True
+    )
+
+    st.warning(
+        "Les scénarios sont hypothétiques. "
+        "Les pertes dépendent des chocs définis "
+        "et des pondérations du portefeuille. "
+        "Ils ne constituent pas une prévision "
+        "des pertes futures."
+    )
+
+# PIED DE PAGE
 st.divider()
-st.caption(f"OBV Quant Terminal · Projet académique · Historique : {BEGIN.strftime('%d/%m/%Y')} – {END.strftime('%d/%m/%Y')} · Aucun conseil d'investissement")
+# =====================================
+# DESIGN GLOBAL - OBV QUANT TERMINAL
+# =====================================
+
+st.markdown("""
+<style>
+
+.stApp {
+    background-color: #0b1017;
+    color: #e2e8f0;
+}
+
+[data-testid="stSidebar"] {
+    background-color: #121b28;
+    border-right: 1px solid #293241;
+}
+
+[data-testid="stMetric"] {
+    background-color: #172131;
+    padding: 18px;
+    border: 1px solid #293241;
+    border-radius: 12px;
+}
+
+[data-testid="stMetricValue"] {
+    color: #ff9900;
+}
+
+h1, h2, h3 {
+    color: #f8fafc;
+}
+
+hr {
+    border-color: #293241;
+}
+
+</style>
+""", unsafe_allow_html=True)
+
+
+st.caption(
+    "Étude académique exploratoire. "
+    "Les performances passées ne garantissent "
+    "pas les performances futures."
+)
+
+st.caption(
+    "OBV QUANT TERMINAL | MASTER 2 ARM | "
+    "PYTHON & STREAMLIT"
+)
